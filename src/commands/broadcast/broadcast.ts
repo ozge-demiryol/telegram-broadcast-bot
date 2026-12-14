@@ -43,15 +43,20 @@ export const broadcastCommand = (
       const chatId = ctx.chat!.id;
 
       // Edit the confirmation message to prevent multiple clicks and provide feedback
-      await ctx.editMessageText("Starting the broadcast process...");
+      // On a double click the text is already changed and Telegram rejects the edit
+      await ctx.editMessageText("Starting the broadcast process...").catch(() => {});
 
       // STEP 1: Check ongoing broadcasts
       const ongoing = await broadcastRepository.getOngoingBroadcasts();
       const isOngoing = ongoing.length > 0;
 
       // STEP 2: Add new broadcast into the queue
-      await broadcastRepository.createBroadcast(userId, messageId, chatId);
-      await broadcastWorker.enqueue(userId, messageId, chatId);
+      const created = await broadcastRepository.createBroadcast(userId, messageId, chatId);
+      if (!created) {
+        await ctx.answerCbQuery("This message is already queued or was already broadcast.", { show_alert: true });
+        return;
+      }
+      broadcastWorker.wake();
 
       if (isOngoing) {
         await ctx.reply(
@@ -79,16 +84,20 @@ export const broadcastCommand = (
     }
   });
 
-  // Listener for the 'Stop Broadcast' button click
-  bot.action("stop_broadcast", adminOnlyAction(subscriberRepository), async (ctx) => {
+  // Listener for the 'Stop Broadcast' button click.
+  // Buttons sent before the id was added mean "the one running now".
+  bot.action(/^stop_broadcast(?:_(\d+))?$/, adminOnlyAction(subscriberRepository), async (ctx) => {
     try {
-      if (!broadcastWorker.isAnyBroadcastRunning()) {
+      const jobId = ctx.match[1] ? parseInt(ctx.match[1]) : broadcastWorker.runningJobId;
+
+      // Cancel in the database first, so the job does not come back after a restart
+      if (jobId === null || !(await broadcastRepository.cancel(jobId))) {
         await ctx.reply("⚠️ Broadcast already finished. You cannot stop a completed broadcast");
         await ctx.answerCbQuery("Broadcast already finished.");
         return;
       }
 
-      broadcastWorker.stopBroadcast();
+      broadcastWorker.stopBroadcast(jobId);
       await ctx.reply("🛑 Stopping broadcast...");
       await ctx.answerCbQuery("Stopping...");
     } catch (error) {

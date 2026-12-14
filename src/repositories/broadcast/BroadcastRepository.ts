@@ -1,5 +1,5 @@
 import { GetLogger } from "../../infrastructure/logger";
-import { IBroadcastRepository, BroadcastJob } from "./IBroadcastRepository";
+import { IBroadcastRepository, BroadcastJob, BroadcastProgress } from "./IBroadcastRepository";
 
 export class BroadcastRepository implements IBroadcastRepository {
   private logger = GetLogger("BroadcastRepository");
@@ -22,42 +22,62 @@ export class BroadcastRepository implements IBroadcastRepository {
     adminId: number,
     messageId: number,
     chatId: number
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.db.query(
         "INSERT INTO broadcasts (admin_id, message_id, chat_id, status) VALUES (?, ?, ?, 'pending')",
         [adminId, messageId, chatId]
       );
-    } catch (error) {
+      return true;
+    } catch (error: any) {
+      // unique (chat_id, message_id): a double click on Confirm
+      if (error.code === "ER_DUP_ENTRY") return false;
       this.logger.error("Error creating broadcast record:", error);
       throw new Error("Failed to create a new broadcast entry.");
     }
   }
 
-  async getNextPendingBroadcast(): Promise<BroadcastJob | null> {
-    try {
-      const [rows] = await this.db.query(
-        "SELECT * FROM broadcasts WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+  // Takes the oldest pending job. The status condition in the UPDATE makes sure
+  // only one caller can win it.
+  async claimNext(): Promise<BroadcastJob | null> {
+    while (true) {
+      const [pending] = await this.db.query(
+        "SELECT id FROM broadcasts WHERE status = 'pending' ORDER BY created_at, id LIMIT 1"
       );
-      return rows && rows.length > 0 ? rows[0] : null;
-    } catch (error) {
-      this.logger.error("Error fetching next pending broadcast:", error);
-      throw new Error("Failed to retrieve the next pending broadcast.");
+      if (!pending.length) return null;
+
+      const { id } = pending[0];
+      const [result] = await this.db.query(
+        "UPDATE broadcasts SET status = 'processing', attempts = attempts + 1 WHERE id = ? AND status = 'pending'",
+        [id]
+      );
+      if (result.affectedRows !== 1) continue;
+
+      const [rows] = await this.db.query("SELECT * FROM broadcasts WHERE id = ?", [id]);
+      return rows[0];
     }
   }
 
-  async updateStatus(
-    id: number,
-    status: BroadcastJob["status"]
-  ): Promise<void> {
-    try {
-      await this.db.query("UPDATE broadcasts SET status = ? WHERE id = ?", [
-        status,
-        id,
-      ]);
-    } catch (error) {
-      this.logger.error(`Error updating broadcast status for ID ${id}:`, error);
-      throw new Error(`Failed to update broadcast status to ${status}.`);
-    }
+  async requeueInterrupted(): Promise<void> {
+    await this.db.query("UPDATE broadcasts SET status = 'pending' WHERE status = 'processing'");
+  }
+
+  async saveProgress(id: number, progress: BroadcastProgress): Promise<void> {
+    await this.db.query("UPDATE broadcasts SET ? WHERE id = ?", [progress, id]);
+  }
+
+  async cancel(id: number): Promise<boolean> {
+    const [result] = await this.db.query(
+      "UPDATE broadcasts SET status = 'cancelled' WHERE id = ? AND status IN ('pending', 'processing')",
+      [id]
+    );
+    return result.affectedRows === 1;
+  }
+
+  async finish(id: number, status: BroadcastJob["status"]): Promise<void> {
+    await this.db.query(
+      "UPDATE broadcasts SET status = ? WHERE id = ? AND status = 'processing'",
+      [status, id]
+    );
   }
 }
