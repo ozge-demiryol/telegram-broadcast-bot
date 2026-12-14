@@ -1,0 +1,7 @@
+{
+  "testRunner": "jest",
+  "mutate": ["src/**/*.ts", "!src/**/*.test.ts"],
+  "coverageAnalysis": "perTest",
+  "reporters": ["clear-text", "html", "json"],
+  "ignorePatterns": ["dist", "logs"]
+}
